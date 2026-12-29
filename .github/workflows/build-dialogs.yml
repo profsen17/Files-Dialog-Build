@@ -1,0 +1,66 @@
+name: Build Files v4.4 dialog components
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-dialogs.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - name: Check out official Files v4.4 source
+        uses: actions/checkout@v6
+        with:
+          repository: files-community/Files
+          ref: v4.4
+          path: upstream
+          persist-credentials: false
+      - name: Select MSBuild
+        uses: microsoft/setup-msbuild@v3
+      - name: Build original dialog projects for Files stable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $upstream = Join-Path $env:GITHUB_WORKSPACE 'upstream'
+          $src = Join-Path $upstream 'src'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'output'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          # Match stable-channel protocol and execution alias used by the
+          # upstream Configure-AppxManifest.ps1 release build script.
+          foreach ($kind in @('Open','Save')) {
+            $projectDir = Join-Path $src "Files.App.${kind}Dialog"
+            Get-ChildItem -LiteralPath $projectDir -Filter '*.cpp' -File | ForEach-Object {
+              $content = Get-Content -LiteralPath $_.FullName -Raw
+              if ($content.Contains('files-dev')) {
+                $content.Replace('files-dev','files-stable') | Set-Content -LiteralPath $_.FullName -Encoding utf8 -NoNewline
+              }
+            }
+            foreach ($platform in @('x64','Win32')) {
+              $project = Join-Path $projectDir "Files.App.${kind}Dialog.vcxproj"
+              & msbuild $project /t:Build /p:Configuration=Release "/p:Platform=$platform" /m /v:minimal
+              if ($LASTEXITCODE -ne 0) { throw "Build failed: $kind $platform" }
+              $bits = if ($platform -eq 'x64') { 64 } else { 32 }
+              $name = "Files.App.${kind}Dialog$bits.dll"
+              $binary = Join-Path $src "Files.App\Assets\FilesOpenDialog\$name"
+              if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing built output: $binary" }
+              Copy-Item -LiteralPath $binary -Destination $out
+            }
+          }
+          $sourceCommit = git -C $upstream rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify source revision.' }
+          "Source: https://github.com/files-community/Files/tree/$sourceCommit" | Set-Content (Join-Path $out 'SOURCE.txt')
+          Get-ChildItem -LiteralPath $out -Filter '*.dll' | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))"
+          } | Set-Content (Join-Path $out 'SHA256SUMS.txt')
+          Copy-Item (Join-Path $upstream 'LICENSE-MIT') $out
+      - name: Upload compiled DLLs
+        uses: actions/upload-artifact@v7
+        with:
+          name: Files-v4.4-stable-dialogs-x64-x86
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
